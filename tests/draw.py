@@ -19,7 +19,14 @@ def found():
                 yield {"at": str(c.relative_to(HOME)), "kind": KINDS[kind.name.lower()], "docs": [str(f.relative_to(HOME)) for f in docs], "given": [str(f.relative_to(HOME)) for f in given]}
 
 
+def razorhack():
+    """Here the files the players got are in dist/, away from the solution."""
+    for kind, name in {"cryptography": "crypto", "forensics": "forensics", "stego": "stego", "rev": "rev", "misc": "misc"}.items():
+        for c in sorted((HOME / "razorhack-2026-challenges-public/challenges" / kind).iterdir()):
+            files = [f for f in c.rglob("*") if f.is_file() and not f.is_symlink()]; docs = [f for f in files if f.name in ("README.md", "challenge.yml") or f.suffix == ".md" and "solution" in f.parts or f.name == "solve.py"]
+            yield {"at": str(c.relative_to(HOME)), "kind": name, "docs": [str(f.relative_to(HOME)) for f in docs], "given": [str(f.relative_to(HOME)) for f in files if (c / "dist") in f.parents]}
+
+
 if __name__ == "__main__":
-    all_ = list(found()); ok = [c for c in all_ if c["docs"] and c["given"]]; pick = random.Random(2612).sample(ok, min(20, len(ok)))
-    print(len(all_), "challenges,", len(ok), "with a file and a solution:", dict(Counter(c["kind"] for c in ok))); print("drawn:", dict(Counter(c["kind"] for c in pick)), "files each:", sorted(len(c["given"]) for c in pick), "docs each:", sorted(len(c["docs"]) for c in pick))
-    (HOME / "drawn.json").write_text(json.dumps(pick, indent=1))
+    r = random.Random(2612); usable = lambda all_: [c for c in all_ if c["docs"] and c["given"] and len(c["given"]) <= 40]; pick = r.sample(usable(razorhack()), 14) + r.sample(usable(found()), 6)
+    print("drawn:", dict(Counter(c["kind"] for c in pick)), "| files each:", sorted(len(c["given"]) for c in pick)); (HOME / "drawn.json").write_text(json.dumps(pick, indent=1))
