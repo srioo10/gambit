@@ -61,12 +61,16 @@ def same(a, b):
     return near > .5 or near > .3 and name > .6 and len(n & m) > 1 or bool(a.get("move")) and a.get("move") == b.get("move") and near > .22
 
 
+WORTH = {"sonnet": 1, "opus": .7, "haiku": .5}      # measured on 47 practice challenges, see tests/pool.py
+def worth_of(agent): return next((w for k, w in WORTH.items() if k in agent), .5)
+
+
 def merge(book, said):
     """One order out of the book's moves and every agent's list. said: {agent: paths}. A path several agree on goes up."""
     out = []
     for agent, paths in said.items():
         for i, p in enumerate(paths):
-            twin = next((o for o in out if same(o, p)), None); worth = 1 / (i + 1.4)
+            twin = next((o for o in out if same(o, p)), None); worth = worth_of(agent) / (i + .7)
             if twin and agent in twin["by"]: continue
             if twin: twin["score"] += worth; twin["by"].append(agent); twin["facts"] = list(dict.fromkeys(twin["facts"] + p["facts"]))
             else: out.append({**p, "score": worth, "by": [agent], "from": "ai"})
@@ -78,22 +82,32 @@ def merge(book, said):
     return sorted(out, key=lambda p: -p["score"])
 
 
+ATONCE = 2      # how many agents work on one question. More didn't find more
 def think(gist, facts, inside, who, crossed=(), mine=(), limit=60, stop=lambda: False):
     """Yields (paths, who answered) every time it gets better: the book's paths at once, then again with each path an agent finishes."""
     book = B.moves(gist, facts, mine=mine); yield merge(book, {}), []
     if not who: return
-    text = prompt(gist, facts, inside, crossed); said = {}; news = queue.Queue(); left = len(who)
-    for a in who: threading.Thread(target=lambda a=a: news.put((a, None, one(a, text, lambda a, got: news.put((a, got, None)), limit))), daemon=True).start()
+    text = prompt(gist, facts, inside, crossed); said = {}; news = queue.Queue(); left = 0; spare = list(who)
+    def ask():
+        a = spare.pop(0); threading.Thread(target=lambda a=a: news.put((a, None, one(a, text, lambda a, got: news.put((a, got, None)), limit))), daemon=True).start()
+    for _ in range(min(ATONCE, len(spare))): ask(); left += 1
     while left and not stop():
         a, got, why = news.get()
-        if got is None: left -= 1; why and print(f"{a}: {why}", file=sys.stderr, flush=True); continue
+        if got is None:
+            left -= 1
+            if why:      # the next one steps in
+                print(f"{a}: {why}", file=sys.stderr, flush=True)
+                if a not in said and spare: ask(); left += 1
+            continue
         said[a] = fits({"paths": got}, facts, inside); yield merge(book, said), list(said)
 
 
 def paths(gist, files, who=None, crossed=(), mine=(), limit=60):
-    """The same from files on the disk: yields (facts, paths, who answered)."""
-    facts = F.study(files)
-    for list_, by in think(gist, facts, F.peek(files), who or agents.agents()[:3], crossed, mine, limit): yield facts, list_, by
+    """The same from files on the disk: yields (facts, paths, who answered). A program is taken apart by Ghidra first, if it's installed."""
+    import ghidra
+    facts = F.study(files); yield facts, merge(B.moves(gist, facts, mine=mine), {}), []
+    inside = "\n".join(ghidra.text(f) for f in files if any(x["file"] == getattr(f, "name", str(f).rsplit("/", 1)[-1]) and x["tag"] in ("elf", "exe") for x in facts))
+    for list_, by in think(gist, facts, (inside + "\n" + F.peek(files)).strip(), who or agents.agents(), crossed, mine, limit): yield facts, list_, by
 
 
 if __name__ == "__main__":

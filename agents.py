@@ -24,11 +24,12 @@ You answer one question from the message alone. You have no tools, no files and 
 def agents():
     """The ones to try, in order. GAMBIT_AGENT is a list with ; between them:
        claude | claude MODEL | opencode (any free model) | opencode MODEL | any other command, with {prompt} and {image} where they go"""
-    want = [a.strip() for a in os.environ.get("GAMBIT_AGENT", "").split(";") if a.strip()] or [a for a in ("opencode", "claude") if shutil.which(a)]
+    want = [a.strip() for a in os.environ.get("GAMBIT_AGENT", "").split(";") if a.strip()] or [a for a in ("claude sonnet", "claude opus", "opencode") if shutil.which(a.split()[0])]
     out = []
     for a in want:
         if a != "opencode": out.append(a); continue
-        free = [m.strip() for m in subprocess.run(["opencode", "models"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL).stdout.split() if m.endswith("-free")]
+        try: free = [m.strip() for m in subprocess.run(["opencode", "models"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL).stdout.split() if m.endswith("-free")]
+        except (OSError, subprocess.TimeoutExpired): free = []
         out += ["opencode " + m for m in sorted(free, key=lambda m: next((i for i, g in enumerate(GOOD) if g in m), 9))]
     if not out: raise SystemExit("No AI agent found. Install opencode (it has free models), or set GAMBIT_AGENT to a command with {prompt} in it.")
     return out

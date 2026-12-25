@@ -9,6 +9,10 @@ BOX = {"PATH": "/usr/sbin:/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C.U
 POOL = cf.ThreadPoolExecutor(12)
 
 
+try: import numpy as np
+except ImportError: np = None      # then the pictures and sounds are only looked at from the outside
+
+
 def tool(*cmd, limit=6, text=True):
     """What one of the usual programs says about a file, or nothing if it's missing or slow."""
     if not shutil.which(cmd[0], path=BOX["PATH"]): return "" if text else b""
@@ -207,13 +211,12 @@ def png(b):
     if raw and not head[6]:
         if len(raw) > line * h + line: out.append(("taller", f"has pixels for {len(raw) // line} rows, but says it's {h} high: part of the picture is hidden", 3))
         elif len(raw) < line * h * .98 and len(raw) < 48 << 20: out.append(("damaged", f"has pixels for {len(raw) // line} of its {h} rows", 2))
-        if depth == 8 and colour in (0, 2, 4, 6): out += pixels(unfilter(raw[:line * min(h, max(64, 1_500_000 // w))], line, ch), ch)
+        if np and depth == 8 and colour in (0, 2, 4, 6): out += pixels(unfilter(raw[:line * min(h, max(64, 1_500_000 // w))], line, ch), ch)
     return out, b[at:]
 
 
 def unfilter(raw, line, ch):
     """The real pixel values behind a PNG's row filters."""
-    import numpy as np
     rows = np.frombuffer(raw[:len(raw) // line * line], np.uint8).reshape(-1, line); kinds = rows[:, 0]; x = rows[:, 1:].astype(np.uint8).copy(); last = np.zeros(line - 1, np.uint8); stop = time.time() + .22
     for i, f in enumerate(kinds):
         r = x[i]
@@ -233,7 +236,6 @@ def unfilter(raw, line, ch):
 
 def pixels(x, ch):
     """Whether something is written in the lowest bits of the pixels."""
-    import numpy as np
     out = []; p = x.reshape(x.shape[0], -1, ch); colours = ch - (ch in (2, 4))
     for name, sel in (("red, green and blue", p[:, :, :colours]), *((n, p[:, :, i:i + 1]) for i, n in enumerate(("red", "green", "blue")[:colours])), *((("the transparency", p[:, :, -1:]),) if ch in (2, 4) else ())):
         bits = (sel & 1).reshape(-1)[:8 * 4096]; bytes_ = np.packbits(bits).tobytes(); head = bytes_[:64]; good = 0
@@ -280,7 +282,6 @@ def exif(path, k):
 
 # ---------- sound ----------
 def wav(b):
-    import numpy as np
     out = []; at = 12; fmt = None; data = b""
     while at + 8 <= len(b):
         k, n = b[at:at + 4], int.from_bytes(b[at + 4:at + 8], "little"); body = b[at + 8:at + 8 + n]
@@ -291,6 +292,7 @@ def wav(b):
     if not fmt or not data: return out + [("damaged", "is a broken WAV file", 2)], b""
     ch, rate, bits = fmt[1], fmt[2], fmt[5]; secs = len(data) / max(1, ch * rate * bits // 8); out.append(("audio", f"is a sound of {secs:.0f} seconds, {rate} Hz, {ch} channel{'s' * (ch > 1)}", 0))
     if bits not in (8, 16) or ch < 1 or not rate: return out, b[at:]
+    if not np: return out, b""
     x = np.frombuffer(data[:len(data) // (bits // 8) * (bits // 8)], np.int16 if bits == 16 else np.uint8)[:40_000_000]; low = np.packbits((x[:8 * 2048] & 1).astype(np.uint8)).tobytes(); good = 0
     while good < len(low) and 32 <= low[good] < 127: good += 1
     if good >= 8 and len(set(low[:good])) > 3: out.append(("lsb", f"the lowest bits of the samples spell text: {short(low[:good].decode(), 50)}", 3))

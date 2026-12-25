@@ -53,7 +53,7 @@ def tell(done):
 
 
 if __name__ == "__main__":
-    what, out, many = sys.argv[1], Path(sys.argv[2]), int((sys.argv + ["4"])[3]); who = agents.agents()[:3]; judges = [j.strip() for j in os.environ.get("JUDGES", "claude sonnet").split(";")]
+    what, out, many = sys.argv[1], Path(sys.argv[2]), int((sys.argv + ["4"])[3]); who = agents.agents()[:brain.ATONCE]; judges = [j.strip() for j in os.environ.get("JUDGES", "claude sonnet").split(";")]
     if what == "practice": import practice; list_ = practice.all_(); random.Random(7).shuffle(list_); list_ = list_[:int(os.environ.get("N", "24"))]
     else: home = Path.home() / ".cache/ctf-table/sealed"; list_ = [{**c, "docs": [str(home / d) for d in c["docs"]], "given": [str(home / g) for g in c["given"]]} for c in json.loads((home / "drawn.json").read_text())]
     done = json.loads(out.read_text()) if out.is_file() else []; todo = [c for c in list_ if c["given"][0] not in {d["at"] for d in done}]

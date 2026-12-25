@@ -6,7 +6,7 @@
 Settings, all optional: GAMBIT_AGENT ("claude sonnet;opencode", see agents.py), GAMBIT_NOTES (folder with your notes), GAMBIT_HOME (where challenges are kept)."""
 import hmac, http.server, json, os, queue, re, secrets, shutil, socket, subprocess, sys, threading, time, urllib.parse, urllib.request
 from pathlib import Path
-import agents, brain, facts as F, mine, moves
+import agents, brain, facts as F, ghidra, mine, moves
 
 HOME = Path(os.environ.get("GAMBIT_HOME", Path.home() / ".local/share/gambit")); LOCK = threading.RLock(); boards = {}; listeners = []; inside = {}; round_ = {}; WHO = None
 STUCK = 15 * 60; now = lambda: int(time.time())
@@ -34,7 +34,7 @@ def show(b, keep=True):
 
 def new(title="", points=0):
     with LOCK:
-        c = re.sub(r"\W+", "-", title.lower()).strip("-")[:30] or "challenge"; c += "-" + secrets.token_hex(2); b = boards[c] = {"id": c, "title": title, "points": points, "gist": "", "files": [], "facts": [], "paths": [], "ink": [], "state": "open", "ai": True, "made": now(), "spent": 0, "since": 0, "log": [], "busy": [], "looking": False}
+        c = re.sub(r"\W+", "-", title.lower()).strip("-")[:30] or "challenge"; c += "-" + secrets.token_hex(2); b = boards[c] = {"id": c, "title": title, "points": points, "gist": "", "files": [], "facts": [], "paths": [], "ink": [], "state": "open", "ai": True, "made": now(), "spent": 0, "since": 0, "log": [], "busy": [], "looking": False, "read": {}}
         note(b, "started"); show(b); return b
 def note(b, what, path=None): b["log"].append([now(), what, *([path] if path else [])])
 
@@ -57,11 +57,14 @@ def front(b):
 def text_of(p): return f"{p['name']}. {p['idea']}"
 def lay(b, list_, by, parent=None):
     """Puts a fresh list on the table without disturbing what you did: a path you touched keeps its place and its words."""
-    there = [p for p in b["paths"] if p["parent"] == parent]; seen = set(); fresh = []
-    for x in list_[:7]:
-        old = next((p for p in there if p["id"] not in seen and (p["name"] == x["name"] or p.get("move") and p.get("move") == x.get("move") or brain.same(p, x))), None)
+    there = [p for p in b["paths"] if p["parent"] == parent]; seen = set(); fresh = []; twin = {}
+    for fits in (lambda p, x: p["name"].lower() == x["name"].lower(), lambda p, x: bool(p.get("move")) and p["move"] == x.get("move") or brain.same(p, x)):      # first the same name, then the same idea
+        for i, x in enumerate(list_[:7]):
+            if i not in twin and (p := next((p for p in there if p["id"] not in seen and fits(p, x)), None)): twin[i] = p; seen.add(p["id"])
+    for i, x in enumerate(list_[:7]):
+        old = twin.get(i)
         if old:
-            seen.add(old["id"]); old["score"] = round(x["score"], 3); old["by"] = x["by"]
+            old["score"] = round(x["score"], 3); old["by"] = x["by"]
             if old["state"] == "open" and old["from"] == "book" and x["from"] == "ai": old.update({k: x[k] for k in ("name", "idea", "check", "facts", "learn", "move", "from")})
         else: fresh.append({"id": secrets.token_hex(3), "parent": parent, "state": "open", "found": "", "spent": 0, "since": 0, "at": now(), "score": round(x["score"], 3), **{k: x.get(k, "") for k in ("name", "idea", "check", "learn", "move", "from")}, "facts": x["facts"], "by": x["by"]})
     keep = [p for p in there if p["id"] in seen or p["state"] != "open"]; room = 5 if parent is None else 3; open_ = sorted([p for p in keep if p["state"] == "open"] + fresh, key=lambda p: -p["score"])
@@ -73,34 +76,39 @@ def lay(b, list_, by, parent=None):
         if p["parent"] == parent and "mine" not in p or p.get("said") != p["name"]: p["mine"] = mine.find(text_of(p) + " " + p["check"], names); p["said"] = p["name"]
 
 
-def think(c, parent=None, wait=0):
-    """Works the paths out again in the background. Only the newest question counts."""
-    key = (c, parent); round_[key] = turn = round_.get(key, 0) + 1; late = lambda: round_.get(key) != turn
+def think(c, parent=None, wait=0, better=False):
+    """Works the paths out again in the background. A new question replaces the old one at once. With better=True (we know more now, but the
+    question is the same) the old round goes on until the new one has something to show, so the table is never empty while you wait."""
+    key = (c, parent); r = round_.setdefault(key, {"next": 0, "good": 0, "run": set()})
+    with LOCK: r["next"] += 1; me = r["next"]; r["good"] = r["good"] if better else me
+    late = lambda: r["good"] > me
+    def busy():
+        with LOCK: b = boards[c]; on = any(n >= r["good"] for n in r["run"]); b["busy"] = sorted(set(b["busy"]) - {parent or "all"} | ({parent or "all"} if on else set())); show(b)
     def go():
         with LOCK:
             b = boards[c]; up = next((p for p in b["paths"] if p["id"] == parent), None); gist = f"{b['title']}. {b['gist']}"; facts = list(b["facts"]); dead = [text_of(p) + (f" They found: {p['found']}" if p["found"] else "") for p in b["paths"] if p["state"] == "dead"]
             if up: gist += f"\n\nThey're on this path: {text_of(up)}\nWhat they found on it: {up['found']}\nGive the next steps from there, not other beginnings."
             helped = {p["move"] for o in boards.values() for p in o["paths"] if p["state"] == "works" and p.get("move")}; files = [folder(c) / "files" / f["name"] for f in b["files"]]
         if len(gist.split()) < 3 and not facts: return
-        if up is None:
+        if up is None and not better:
             for list_, by in brain.think(gist, facts, "", []):
                 with LOCK: lay(b, [x for x in list_ if x["name"] not in {p["name"] for p in b["paths"] if p["state"] == "dead"}], by); show(b)
         end = time.time() + wait
         while time.time() < end:
             if late(): return
             time.sleep(.05)
-        if late() or not b["ai"]: return
-        who = [a for a in WHO if a][:3]
-        with LOCK: b["busy"] = sorted(set(b["busy"]) | {parent or "all"}); show(b, False)
+        who = WHO or []
+        if late() or not b["ai"] or not who: return
+        r["run"].add(me); busy()
         try:
-            if c not in inside: inside[c] = F.peek(files)
-            for list_, by in brain.think(gist, facts, inside[c], who, dead, helped, stop=late):
+            with LOCK: seen = inside.get(c)
+            if seen is None: seen = (source(c) + "\n" + F.peek(files)).strip(); inside[c] = seen
+            for list_, by in brain.think(gist, facts, seen, who, dead, helped, stop=late):
                 if late(): return
-                if by:
-                    with LOCK: lay(b, [x for x in list_ if x["from"] == "ai" or up is None], by, parent); show(b)
-        finally:
-            if not late():
-                with LOCK: b["busy"] = [x for x in b["busy"] if x != (parent or "all")]; show(b)
+                if not by or better and r["good"] < me and sum(x["from"] == "ai" for x in list_) < 3: continue
+                with LOCK: r["good"] = max(r["good"], me); lay(b, [x for x in list_ if x["from"] == "ai" or up is None], by, parent); show(b)
+        except OSError as e: print(f"{b['title']}: {e}", flush=True)
+        finally: r["run"].discard(me); busy()
     threading.Thread(target=go, daemon=True).start()
 
 
@@ -111,6 +119,21 @@ def look(c):
     got = F.study(files)
     with LOCK: b["facts"] = got; b["looking"] = False; b["took"] = round((time.time() - t) * 1000); inside.pop(c, None); show(b)
     think(c)
+    todo = [f["name"] for f in b["files"] if f["name"] not in b.setdefault("read", {}) and any(x["file"] == f["name"] and x["tag"] in ("elf", "exe") for x in got)] if ghidra.home() else []
+    for name in todo: threading.Thread(target=decompile, args=(c, name), daemon=True).start()
+
+
+def readable(c): f = folder(c) / "code.json"; return json.loads(f.read_text()) if f.is_file() else {}
+def source(c): return "\n".join(ghidra.text(n, fs) for n, fs in readable(c).items())
+def decompile(c, name):
+    """Ghidra takes a few seconds, so the first paths don't wait for it. When it's done the AIs look again, now with the real code."""
+    b = boards[c]
+    with LOCK: b["read"][name] = "reading"; show(b)
+    got = ghidra.read(folder(c) / "files" / name)
+    with LOCK:
+        if got: (folder(c) / "code.json").write_text(json.dumps({**readable(c), name: got}, ensure_ascii=False))
+        b["read"][name] = "done" if got else "nothing"; inside.pop(c, None); show(b)
+    if got and b["state"] == "open": think(c, better=True)
 
 
 # ---------- what you do on the table ----------
@@ -124,7 +147,10 @@ def act(b, what, d):
     elif what == "ai":
         b["ai"] = bool(d["on"]); show(b)
         if b["ai"]: think(c)
-        else: round_[(c, None)] = round_.get((c, None), 0) + 1; b["busy"] = []; show(b)
+        else:
+            for (k, _), r in round_.items():
+                if k == c: r["next"] += 1; r["good"] = r["next"]
+            b["busy"] = []; show(b)
     elif what == "path":
         p = next(p for p in b["paths"] if p["id"] == d["id"]); to = d.get("state", p["state"]); was = p["state"]
         if to not in ("open", "on", "dead", "works"): raise ValueError("no such state")
@@ -141,7 +167,7 @@ def act(b, what, d):
     elif what == "clip": clip(next(p for p in b["paths"] if p["id"] == d["id"])["mine"][int(d["i"])]["commands"][int(d["k"])]["text"])
     elif what == "solved":
         rest(b); b["state"] = "solved" if d.get("on", True) else "open"; note(b, "solved" if b["state"] == "solved" else "opened again"); b["writeup"] = draft(b) if b["state"] == "solved" else ""; show(b)
-    elif what == "remove-file": b["files"] = [f for f in b["files"] if f["name"] != d["name"]]; (folder(c) / "files" / Path(d["name"]).name).unlink(missing_ok=True); threading.Thread(target=look, args=(c,), daemon=True).start()
+    elif what == "remove-file": b["files"] = [f for f in b["files"] if f["name"] != d["name"]]; b.get("read", {}).pop(d["name"], None); (folder(c) / "files" / Path(d["name"]).name).unlink(missing_ok=True); threading.Thread(target=look, args=(c,), daemon=True).start()
     else: raise ValueError("no such thing")
 
 
@@ -182,11 +208,12 @@ class Page(http.server.BaseHTTPRequestHandler):
         if r == "" and not self.path.split("?")[0].endswith("/"): self.send_response(301); self.send_header("Location", f"/{KEY}/"); self.send_header("Content-Length", "0"); return self.end_headers()
         if r == "": return self.say((Path(__file__).parent / "table.html").read_text(), "text/html; charset=utf-8")
         if r == "live": return self.live()
+        if r and r.endswith("/code") and (c := r.split("/")[1]) in boards: return self.say(readable(c))
         if r and re.fullmatch(r"fonts/[\w-]+\.ttf", r) and (f := Path(__file__).parent / r).is_file(): return self.say(f.read_bytes(), "font/ttf")
         self.say("not here", "text/plain", 404)
     def live(self):
         q = queue.Queue(); self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.send_header("Cache-Control", "no-store"); self.send_header("Connection", "close"); self.end_headers(); self.close_connection = True
-        with LOCK: first = json.dumps({"all": sorted(boards.values(), key=lambda b: b["made"]), "now": now(), "stuck": STUCK, "agents": [a.replace("opencode opencode/", "").replace("-free", "") for a in WHO[:3]]}, ensure_ascii=False); listeners.append(q)
+        with LOCK: first = json.dumps({"all": sorted(boards.values(), key=lambda b: b["made"]), "now": now(), "stuck": STUCK, "agents": [a.replace("opencode opencode/", "").replace("-free", "") for a in WHO[:brain.ATONCE]]}, ensure_ascii=False); listeners.append(q)
         try:
             self.wfile.write(f"data: {first}\n\n".encode()); self.wfile.flush()
             while True:
@@ -215,7 +242,7 @@ class Page(http.server.BaseHTTPRequestHandler):
             while left and (part := self.rfile.read(min(left, 1 << 20))): out.write(part); left -= len(part)
         if left: f.with_name(f.name + ".part").unlink(); return self.say({"error": "The file didn't come through whole. Try again."}, code=400)
         f.with_name(f.name + ".part").replace(f); f.chmod(0o600)
-        with LOCK: b["files"] = [x for x in b["files"] if x["name"] != name] + [{"name": name, "size": size}]; note(b, f"file {name}")
+        with LOCK: b["files"] = [x for x in b["files"] if x["name"] != name] + [{"name": name, "size": size}]; b.setdefault("read", {}).pop(name, None); note(b, f"file {name}")
         self.say({"ok": True}); look(b["id"])
 
 
@@ -224,10 +251,11 @@ def serve(port="8322"):
     load(); KEY = token()
     try: WHO = agents.agents()
     except SystemExit: WHO = []; print("No AI agent found, so you get the book of moves and your own notes only.", flush=True)
-    for b in boards.values(): rest(b)
+    for b in boards.values(): rest(b); b["read"] = {n: s for n, s in b.get("read", {}).items() if s != "reading"}
     threading.Thread(target=mine.find, args=("warm up",), daemon=True).start()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s: s.connect(("192.0.2.1", 9)); ip = s.getsockname()[0]      # sends nothing, only finds this computer's address
-    print(f"{len(boards)} challenges. Open this on the iPad and here: http://{ip}:{port}/{KEY}/", flush=True); (HOME / "port").write_text(str(port)); server = http.server.ThreadingHTTPServer(("0.0.0.0", int(port)), Page); server.daemon_threads = True; server.serve_forever()
+    server = http.server.ThreadingHTTPServer(("0.0.0.0", int(port)), Page); server.daemon_threads = True
+    print(f"{len(boards)} challenges. Open this on the iPad and here: http://{ip}:{port}/{KEY}/", flush=True); (HOME / "port").write_text(str(port)); server.serve_forever()
 
 
 def add(title, *files):
