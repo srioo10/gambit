@@ -106,7 +106,7 @@ def test_from_words_to_solved(table):
     ai = [p for p in b["paths"] if p["from"] == "ai"]; table.do(c, "path", id=ai[0]["id"], state="dead"); table.do(c, "path", id=ai[1]["id"], state="on"); table.do(c, "path", id=ai[1]["id"], found="a key falls out")
     b = table.until(c, lambda b: any(p["parent"] == ai[1]["id"] for p in b["paths"]) and not b["busy"]); by = {p["id"]: p for p in b["paths"]}; assert by[ai[0]["id"]]["state"] == "dead" and by[ai[1]["id"]]["state"] == "on"
     table.do(c, "path", id=ai[1]["id"], state="works"); table.do(c, "path", id=ai[0]["id"], found="nothing there"); s, r = table.do(c, "solved", on=True); note = (table.notes / "gambit" / json.loads(r)["writeup"]).read_text()
-    assert "# Apple Vault" in note and "200 points" in note and "a key falls out" in note and f"- {ai[0]['name']}: nothing there" in note
+    assert "# Apple Vault" in note and "200 points" in note and "a key falls out" in note and "flowchart LR" in note and f'["{ai[0]["name"]}"]:::dead' in note and f"- {ai[0]['name']}: nothing there" in note
     table.do(c, "solved", on=False); table.do(c, "solved", on=True); assert len(list((table.notes / "gambit").iterdir())) == 2      # never writes over an older one
 
 
@@ -132,3 +132,14 @@ def test_ghidra_finds_main_without_names(tmp_path):
     import shutil
     if not shutil.which("gcc"): pytest.skip("no compiler")
     (tmp_path / "a.c").write_text('#include <string.h>\n#include <stdio.h>\nint main(int c, char **v){ char b[32]; if(!fgets(b,32,stdin)) return 1; for(int i=0;b[i];i++) b[i]^=0x21; return memcmp(b,"SDBSDU",6); }'); subprocess.run(["gcc", "-O1", "-s", "-o", tmp_path / "a", tmp_path / "a.c"], check=True); got = ghidra.read(tmp_path / "a"); assert "0x21" in got[0]["code"] and "memcmp" in got[0]["code"] or "0x21" in " ".join(g["code"] for g in got)
+
+
+def test_your_drawing_becomes_your_own_paths(tmp_path, monkeypatch):
+    monkeypatch.setenv("GAMBIT_HOME", str(tmp_path)); import importlib, gambit; G = importlib.reload(gambit); b = G.new("Old Stick", 0); b["files"] = [{"name": "usb.img", "size": 1}]; step = lambda t, s="open", a=-1: {"text": t, "state": s, "after": a}
+    G.placed(b, {"steps": [step("usb.img", "start"), step("MOUNT IT", a=0), step("empty", "dead", 1), step("carve jpgs", "worked", 1), step("", a=3), step("strings", a=99)], "notes": ["pin 4444", "pin 4444"]})
+    by = {p["name"]: p for p in b["paths"]}; assert set(by) == {"Mount it", "empty", "carve jpgs", "strings"} and by["Mount it"]["parent"] is None and by["empty"]["parent"] == by["carve jpgs"]["parent"] == by["Mount it"]["id"] and (by["empty"]["state"], by["carve jpgs"]["state"]) == ("dead", "works") and "pin 4444" in b["gist"]
+    G.placed(b, {"steps": [step("Mount it"), step("empty", a=0)], "notes": []}); assert len(b["paths"]) == 4      # the same drawing twice changes nothing
+    ai = [{"name": f"Way {i}", "idea": w, "check": "c", "facts": ["words"], "move": "", "learn": "", "score": 3 - i / 9, "by": ["x"], "from": "ai"} for i, w in enumerate(["apple tree green", "stone bridge heavy", "river mouth salty", "cloud map weather", "metal gate rusty", "paper boat fold", "wooden clock ticks"])]
+    for _ in range(3): G.lay(b, ai, ["x"])
+    assert {"Mount it", "strings"} <= {p["name"] for p in b["paths"]}
+    with pytest.raises(ValueError): G.act(b, "drawing", {"png": "aGk=", "ink": []})
