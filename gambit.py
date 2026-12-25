@@ -1,10 +1,12 @@
+#!/usr/bin/env python3
 """gambit: where to go first in a CTF. Write the gist, drop the files in, and see the paths.
 
-    python3 gambit.py serve [port]              opens the table for the iPad and this laptop
+    gambit                    turns it on and gives you the link (gambit off turns it off)
+    python3 gambit.py serve [port]              the same, but it stays in this terminal
     python3 gambit.py add "TITLE" [FILE...]     puts a challenge on it from the terminal
 
 Settings, all optional: GAMBIT_AGENT ("claude sonnet;agy;opencode", see agents.py), GAMBIT_NOTES (folder with your notes), GAMBIT_HOME (where challenges are kept)."""
-import base64, hashlib, hmac, http.server, json, os, queue, re, secrets, shutil, socket, subprocess, sys, threading, time, urllib.parse, urllib.request
+import base64, hashlib, hmac, http.server, json, os, queue, re, secrets, shutil, signal, socket, subprocess, sys, threading, time, urllib.parse, urllib.request
 from pathlib import Path
 import agents, brain, facts as F, ghidra, mine, moves
 
@@ -331,9 +333,33 @@ def serve(port="8322"):
     except SystemExit: WHO = []; print("No AI agent found, so you get the book of moves and your own notes only.", flush=True)
     for b in boards.values(): rest(b); b["reading"] = ""; b["read"] = {n: s for n, s in b.get("read", {}).items() if s != "reading"}
     threading.Thread(target=mine.find, args=("warm up",), daemon=True).start()
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s: s.connect(("192.0.2.1", 9)); ip = s.getsockname()[0]      # sends nothing, only finds this computer's address
     server = http.server.ThreadingHTTPServer(("0.0.0.0", int(port)), Page); server.daemon_threads = True
-    print(f"{len(boards)} challenges. Open this on the iPad and here: http://{ip}:{port}/{KEY}/", flush=True); (HOME / "port").write_text(str(port)); server.serve_forever()
+    print(f"{len(boards)} challenges. Open this on the iPad and here: {address(port)}", flush=True); (HOME / "port").write_text(str(port)); (HOME / "on").write_text(f"{os.getpid()} {port}"); server.serve_forever()
+
+
+def on(port="8322"):
+    """Starts it in the background if it's off, and says where it is. It stays on when you close the terminal."""
+    port = running() or port
+    if not running():
+        HOME.mkdir(parents=True, exist_ok=True)
+        with open(HOME / "log", "w") as log: p = subprocess.Popen([sys.executable, "-u", str(Path(__file__).resolve()), "serve", port], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, cwd=HOME)
+        for _ in range(300):
+            if running() or p.poll() is not None: break
+            time.sleep(.1)
+        if not running(): sys.exit("It didn't start:\n" + (HOME / "log").read_text()[-600:])
+    print(f"gambit is on. Open this on the iPad or here:\n\n  {address(running())}\n\ngambit off   turns it off")
+def running():
+    """The port it answers on, or None."""
+    try: port = (HOME / "on").read_text().split()[1]; urllib.request.urlopen(f"http://127.0.0.1:{port}/{token()}/", timeout=3).close(); return port
+    except (OSError, IndexError): return None
+def off():
+    if not running(): return print("gambit is already off")
+    pid = int((HOME / "on").read_text().split()[0]); os.kill(pid, signal.SIGTERM); (HOME / "on").unlink(); print("gambit is off")
+def address(port):
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s: s.connect(("192.0.2.1", 9)); ip = s.getsockname()[0]      # sends nothing, only finds this computer's address
+    except OSError: ip = "127.0.0.1"
+    return f"http://{ip}:{port}/{token()}/"
 
 
 def add(title, *files):
@@ -348,6 +374,8 @@ def add(title, *files):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    if a[:1] == ["serve"] and len(a) < 3: serve(*a[1:])
+    if not a: on()
+    elif a == ["off"]: off()
+    elif a[:1] == ["serve"] and len(a) < 3: serve(*a[1:])
     elif a[:1] == ["add"] and len(a) > 1: add(*a[1:])
     else: sys.exit(__doc__)
