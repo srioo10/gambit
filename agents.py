@@ -56,6 +56,21 @@ def agy(d, model, prompt, pic=None):
     return ["agy", *(["--model", model] if model else []), "--no-server", "--sandbox", "--disable-slash-commands", "--output-format", "stream-json", "-p=" + (f"The picture is {pic}. Look at it first.\n\n" if pic else "") + prompt]
 
 
+def forget(name, said):
+    """agy and opencode save every message, pictures too. Nobody needs those again, so they're deleted right after the answer."""
+    m = re.search(r'"conversation_id":\s*"([\w-]+)"' if name == "agy" else r'"sessionID":\s*"(ses_\w+)"', said) if name in ("agy", "opencode") else None
+    cmd = m and (["agy", "conversations", "clean", "--yes", m[1]] if name == "agy" else ["opencode", "session", "delete", m[1]])
+    def gone():
+        subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        if name == "agy": shutil.rmtree(Path.home() / ".gemini/antigravity-cli/brain" / m[1], ignore_errors=True)      # agy forgets this one, and the pictures are in it
+    if cmd: threading.Thread(target=gone).start()
+
+
+def parts(said):
+    """opencode's answer out of its events, which are the only place where it says how the session is called."""
+    return "".join(e["part"]["text"] for l in said.splitlines() if l.startswith("{") and (e := json.loads(l)).get("type") == "text")
+
+
 def call(cmd, folder, limit, text=None):
     """What a program prints. When the time is up everything it started goes too, or a stuck helper would keep us waiting."""
     with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as given:
@@ -63,6 +78,7 @@ def call(cmd, folder, limit, text=None):
         try: p.wait(limit)
         except subprocess.TimeoutExpired:
             os.killpg(p.pid, signal.SIGKILL); p.wait(); raise
+        finally: out.seek(0); forget(cmd[0], out.read(9000))
         out.seek(0); return out.read()
 
 
@@ -83,7 +99,7 @@ def run(agent, prompt, image=None, limit=150):
             r = next((r["result"] for r in map(json.loads, (l for l in call(agy(d, model, prompt, pic if image else None), d, limit).splitlines() if l.startswith("{"))) if r.get("event") == "result"), {})
             if r.get("status") != "SUCCESS": raise OSError(str(r.get("error") or r.get("status") or "no answer")[:200])
             return r.get("response") or ""
-        if name == "opencode" and "{prompt}" not in agent: (Path(d) / ".opencode/agents").mkdir(parents=True); (Path(d) / ".opencode/agents/alone.md").write_text(ALONE); cmd = ["opencode", "run", "-m", model, "--agent", "alone", prompt, *(["-f", str(pic)] if image else [])]
+        if name == "opencode" and "{prompt}" not in agent: (Path(d) / ".opencode/agents").mkdir(parents=True); (Path(d) / ".opencode/agents/alone.md").write_text(ALONE); cmd = ["opencode", "run", "-m", model, "--agent", "alone", "--format", "json", prompt, *(["-f", str(pic)] if image else [])]; return parts(call(cmd, d, limit))
         elif "{prompt}" not in agent or image and "{image}" not in agent: return ""
         else: cmd = [w.replace("{prompt}", prompt).replace("{image}", str(pic) if image else "") for w in shlex.split(agent)]
         return call(cmd, d, limit)
@@ -98,10 +114,12 @@ def stream(agent, prompt, limit=60):
         elif name == "agy": cmd = agy(d, model, prompt); given = ""
         else: (Path(d) / ".opencode/agents").mkdir(parents=True); (Path(d) / ".opencode/agents/alone.md").write_text(ALONE); cmd = ["opencode", "run", "-m", model, "--agent", "alone", "--format", "json", prompt]; given = ""
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=d, start_new_session=True, text=True); end = threading.Timer(limit, lambda: p.poll() is None and os.killpg(p.pid, signal.SIGKILL)); end.start()
+        first = ""
         try:
             if given: p.stdin.write(given)
             p.stdin.close()
             for line in p.stdout:
+                first = first or line if "conversation_id" in line or "sessionID" in line else first
                 try: e = json.loads(line)
                 except ValueError: continue
                 if e.get("type") == "error": raise OSError(str(e.get("error", {}).get("message", "error"))[:120])
@@ -113,7 +131,7 @@ def stream(agent, prompt, limit=60):
         finally:
             end.cancel()
             if p.poll() is None: os.killpg(p.pid, signal.SIGKILL)
-            p.wait(); p.stdout.close()
+            p.wait(); p.stdout.close(); forget(name, first)
 
 
 def sees(agent):
