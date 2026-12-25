@@ -49,7 +49,7 @@ def one(agent, text, tell, limit=60):
         for piece in agents.stream(agent, text + "\n\nReply with one JSON object and nothing else, in exactly this shape:\n" + json.dumps(agents.sample(PATHS)), limit):
             said += piece
             if "}" in piece and len(got := written(said)) > had: had = len(got); tell(agent, got)
-    except (OSError, subprocess.TimeoutExpired) as e: return str(e)[:120]
+    except (OSError, subprocess.TimeoutExpired) as e: return str(e)[:200]
     return None if had else "no usable answer"
 
 
@@ -87,7 +87,7 @@ def think(gist, facts, inside, who, crossed=(), mine=(), limit=60, stop=lambda: 
     """Yields (paths, who answered) every time it gets better: the book's paths at once, then again with each path an agent finishes."""
     book = B.moves(gist, facts, mine=mine); yield merge(book, {}), []
     if not who: return
-    text = prompt(gist, facts, inside, crossed); said = {}; news = queue.Queue(); left = 0; spare = list(who)
+    text = prompt(gist, facts, inside, crossed); said = {}; news = queue.Queue(); left = 0; spare = agents.ready(who)
     def ask():
         a = spare.pop(0); threading.Thread(target=lambda a=a: news.put((a, None, one(a, text, lambda a, got: news.put((a, got, None)), limit))), daemon=True).start()
     for _ in range(min(ATONCE, len(spare))): ask(); left += 1
@@ -96,7 +96,7 @@ def think(gist, facts, inside, who, crossed=(), mine=(), limit=60, stop=lambda: 
         if got is None:
             left -= 1
             if why:      # the next one steps in
-                print(f"{a}: {why}", file=sys.stderr, flush=True)
+                print(f"{a}: {why}", file=sys.stderr, flush=True); agents.failed(a, why)
                 if a not in said and spare: ask(); left += 1
             continue
         said[a] = fits({"paths": got}, facts, inside); yield merge(book, said), list(said)

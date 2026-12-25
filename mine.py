@@ -3,7 +3,7 @@ import collections, json, math, os, re, textwrap, threading, time
 from pathlib import Path
 
 VAULT = Path(os.environ.get("GAMBIT_NOTES", Path.home() / "Desktop/Projects/root/obs")); LOCK = threading.Lock(); index = {"at": 0, "parts": [], "common": collections.Counter()}
-SKIP = {"themes", "Templates", "archetypes", "gambit", "inkling"}; DULL = set("the and you your for that this with from are was not but can has have had its into out one two what when which then than there their they them will use used using like just also only very any all get got let see how why who where file files flag challenge first here same more some make made look".split())
+SKIP = {"themes", "Templates", "archetypes", "inkling"}; OWN = re.compile(r"writeup|ctf|^gambit/", re.I); DULL = set("the and you your for that this with from are was not but can has have had its into out one two what when which then than there their they them will use used using like just also only very any all get got let see how why who where file files flag challenge first here same more some make made look".split())
 
 
 def words(t): return {re.sub(r"(?:ing|ed|es|s)$", "", w) for w in re.findall(r"[a-z][a-z0-9_+]{2,}", re.sub(r"!\[\[.*?\]\]|https?://\S+", " ", t.lower())) if w not in DULL}
@@ -33,7 +33,8 @@ def read():
                 if len(plain.split()) > 20: here.append({"file": rel.with_suffix("").as_posix(), "title": title, "head": head, "words": words(f"{title} {head} {plain}"), "code": commands(raw)})
                 head, body = re.sub(r"[#|^\[\]`]", "", m[1]).strip(), []
             else: body.append(line)
-        if here and re.search(r"writeup|ctf", rel.as_posix(), re.I): here.append({"file": here[0]["file"], "title": title, "head": "", "words": set().union(*(h["words"] for h in here)), "code": [c for h in here for c in h["code"]], "whole": True})
+        if rel.parts[0] == "gambit" and not any(h["code"] for h in here): continue      # gambit's own first draft teaches nothing until you put your commands in
+        if here and OWN.search(rel.as_posix()): here.append({"file": here[0]["file"], "title": title, "head": "", "words": set().union(*(h["words"] for h in here)), "code": [c for h in here for c in h["code"]], "whole": True})
         parts += here
     return parts
 
@@ -46,11 +47,11 @@ def find(text, files=(), n=2):
     mine = words(text); size = len(parts) or 1; found = []
     for p in parts:
         both = {w for w in mine & p["words"] if common[w] <= max(4, size * .12)}; score = sum(math.log(size / common[w]) for w in both) / (1 + len(p["words"]) / 220) ** .5 * (1.12 if p.get("whole") else 1)
-        if len(both) >= 3 and score > (9 if p.get("whole") or re.search(r"writeup|ctf", p["file"], re.I) else 13): found.append((score, p, sorted(both, key=lambda w: common[w])[:4]))
+        if len(both) >= 3 and score > (9 if p.get("whole") or OWN.search(p["file"]) else 13): found.append((score, p, sorted(both, key=lambda w: common[w])[:4]))
     out = []
     for score, p, why in sorted(found, key=lambda x: -x[0]):
         if any(o["title"] == p["title"] for o in out): continue
-        own = bool(re.search(r"writeup|ctf", p["file"], re.I)); code = []      # from plain notes only the commands that have to do with this path
+        own = bool(OWN.search(p["file"])); code = []      # from plain notes only the commands that have to do with this path
         for c in p["code"] if own else [c for c in p["code"] if words(c) & mine]:
             old = re.findall(r"(?<![\w/.-])[\w-]+\.(?:img|png|jpe?g|zip|pcap(?:ng)?|txt|bin|wav|pdf|py|gz|db|sqlite|exe)\b", c); new = next((f for f in files if old and Path(f).suffix.lower() == Path(old[0]).suffix.lower()), None)
             code.append(c.replace(old[0], new) if new and "\n" not in c else c)

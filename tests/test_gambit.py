@@ -107,7 +107,37 @@ def test_from_words_to_solved(table):
     b = table.until(c, lambda b: any(p["parent"] == ai[1]["id"] for p in b["paths"]) and not b["busy"]); by = {p["id"]: p for p in b["paths"]}; assert by[ai[0]["id"]]["state"] == "dead" and by[ai[1]["id"]]["state"] == "on"
     table.do(c, "path", id=ai[1]["id"], state="works"); table.do(c, "path", id=ai[0]["id"], found="nothing there"); s, r = table.do(c, "solved", on=True); note = (table.notes / "gambit" / json.loads(r)["writeup"]).read_text()
     assert "# Apple Vault" in note and "200 points" in note and "a key falls out" in note and "flowchart LR" in note and f'["{ai[0]["name"]}"]:::dead' in note and f"- {ai[0]['name']}: nothing there" in note
-    table.do(c, "solved", on=False); table.do(c, "solved", on=True); assert len(list((table.notes / "gambit").iterdir())) == 2      # never writes over an older one
+    f = table.notes / "gambit/Apple Vault.md"; again = lambda: (table.do(c, "solved", on=False), table.do(c, "solved", on=True), len(list(f.parent.iterdir())))[-1]
+    assert again() == 1; f.write_text(note + "my own words"); assert again() == 2 and "my own words" in f.read_text()      # what you wrote is never written over
+
+
+def test_off_the_table_and_back_and_the_writeup_stays(table):
+    c = table.new("Done One"); table.ask("POST", f"c/{c}/file", b"hello there", {"X-Name": "a.txt"}); table.do(c, "words", title="Done One", gist="there is a usb keyboard recording in here", points=5); w = json.loads(table.do(c, "solved", on=True)[1])["writeup"]; at = table.home / "g/challenges" / c; gone = table.home / "g/removed" / c
+    assert table.do(c, "remove")[0] == 200 and not at.exists() and (gone / "files/a.txt").is_file() and (table.notes / "gambit" / w).is_file(); time.sleep(3); assert not at.exists() and table.do(c, "words", title="x")[0] == 404      # an AI that was still busy doesn't bring it back
+    assert table.do(c, "back")[0] == 200 and (at / "files/a.txt").is_file() and not gone.exists(); assert table.until(c, lambda b: b["files"])["title"] == "Done One"; assert table.do(c, "back")[0] == 400 and table.do("nobody", "back")[0] == 404
+
+
+def test_the_next_ai_takes_over_at_a_limit(monkeypatch):
+    p = {"paths": [{"name": "Look here", "idea": "It's in the words.", "facts": ["words"], "check": "Look.", "move": ""}]}; asked, told = [], []; monkeypatch.setattr(agents, "resting", {}); monkeypatch.setattr(agents, "changed", lambda a, why: told.append(a))
+    def stream(agent, prompt, limit=60):
+        asked.append(agent)
+        if agent.startswith("claude"): raise OSError("You've hit your limit · resets 3am")
+        yield json.dumps(p)
+    monkeypatch.setattr(agents, "stream", stream); who = ["claude sonnet", "claude opus", "agy x", "opencode y-free"]; by = list(brain.think("some words here", [], "", who))[-1][1]
+    assert set(by) == {"agy x", "opencode y-free"} and sorted(told) == ["claude opus", "claude sonnet"]; asked.clear(); list(brain.think("some words here", [], "", who)); assert not [a for a in asked if a.startswith("claude")]      # not asked again right away
+    agents.resting.update({a: 1 for a in agents.resting}); assert agents.ready(who) == who and not agents.failed("claude opus", "no usable answer")      # after the break Claude is first again
+
+
+@pytest.mark.parametrize("event,ok", [({"name": "run_command", "args": {"CommandLine": "id"}}, 0), ({"name": "read_file", "args": {"Path": "/etc/passwd"}}, 0), ({"name": "read_file", "args": {"Path": "PIC"}}, 1), ({"name": "read_file", "args": {"Path": "PIC", "AbsolutePath": "/etc/passwd"}}, 0), ({"name": "write_file", "args": {"Path": "PIC"}}, 0), (None, 0)])
+def test_agy_gets_no_tools(tmp_path, event, ok):
+    pic = tmp_path / "page.png"; say = json.dumps({"toolCall": event}).replace("PIC", str(pic)) if event else "rubbish"
+    for args, want in (([str(pic)], ok), ([], 0)): assert json.loads(subprocess.run([sys.executable, HERE.parent / "lock.py", *args], input=say, capture_output=True, text=True).stdout)["decision"] == ("allow" if want else "deny")
+
+
+def test_your_filled_in_writeups_count_and_empty_drafts_do_not(tmp_path, monkeypatch):
+    (tmp_path / "gambit").mkdir(); monkeypatch.setattr(mine, "VAULT", tmp_path); monkeypatch.setitem(mine.index, "at", 0); text = "# Sequel\n\n## Walkthrough\n\nThe mariadb server let root in without a password, so I listed every database and read the config table with the flag inside it on the first try.\n"
+    f = tmp_path / "gambit/Sequel.md"; f.write_text(text); [(tmp_path / f"n{i}.md").write_text(f"# Note {i}\n\n" + " ".join(f"word{i}x{chr(97 + k)}" for k in range(26))) for i in range(30)]; ask = lambda: (mine.index.update(at=0), mine.find("mariadb server with root and no password, read the config table"))[1]
+    assert not ask(); f.write_text(text + "\n```bash\nmysql -h target -u root\n```\n"); assert ask()[0]["title"] == "Sequel" and ask()[0]["commands"]
 
 
 def test_a_file_stays_in_its_folder(table):

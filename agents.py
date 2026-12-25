@@ -1,11 +1,23 @@
 """Asks any AI agent that runs in a terminal, and only accepts an answer in the right shape."""
-import base64, json, os, random, re, shlex, shutil, signal, subprocess, tempfile, threading
+import base64, json, os, random, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 EYES = Path.home() / ".cache/gambit/eyes.json"      # which agents can really see a picture
 GOOD = ("mimo", "deepseek", "muse", "hy4")          # free opencode models that read handwriting well in December 2026, tried first
 slow = set()                                         # agents that got stuck in this run, they go last from then on
 last = None                                          # the agent that gave the last answer
+GEMINI = "gemini-4-hydrogen-medium"                  # the one agy uses here, if your account has it
+LIMIT = re.compile(r"\b(limit|quota|429|rate.?limit|exhausted|out of (?:credits|usage)|insufficient)", re.I); BREAK = 20 * 60
+resting = {}                                         # agents at their usage limit, and when to try them again
+changed = lambda agent, why: None                    # gambit.py puts something here, to tell the open pages who took over
+
+
+def failed(agent, why):
+    """Remembers an agent that's at its limit, so the next question doesn't wait for it."""
+    if not LIMIT.search(why or ""): return False
+    new = resting.get(agent, 0) < time.time(); resting[agent] = time.time() + BREAK; new and changed(agent, why); return True
+def ready(who): """The same agents, the ones at their limit last."""; t = time.time(); return sorted(who, key=lambda a: resting.get(a, 0) > t)
+def nick(agent): return "Gemini" if agent.startswith("agy") else re.sub(r"^(claude |opencode (opencode/)?)|-free$", "", agent).capitalize()
 
 
 ALONE = """---
@@ -23,16 +35,25 @@ You answer one question from the message alone. You have no tools, no files and 
 
 def agents():
     """The ones to try, in order. GAMBIT_AGENT is a list with ; between them:
-       claude | claude MODEL | opencode (any free model) | opencode MODEL | any other command, with {prompt} and {image} where they go"""
-    want = [a.strip() for a in os.environ.get("GAMBIT_AGENT", "").split(";") if a.strip()] or [a for a in ("claude sonnet", "claude opus", "opencode") if shutil.which(a.split()[0])]
+       claude | claude MODEL | agy (Gemini, through Antigravity) | agy MODEL | opencode (any free model) | opencode MODEL | any other command, with {prompt} and {image} where they go"""
+    want = [a.strip() for a in os.environ.get("GAMBIT_AGENT", "").split(";") if a.strip()] or [a for a in ("claude sonnet", "claude opus", "agy", "opencode") if shutil.which(a.split()[0])]
     out = []
     for a in want:
+        if a == "agy":
+            try: a += " " + GEMINI if GEMINI in subprocess.run(["agy", "models"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL).stdout.split() else ""
+            except (OSError, subprocess.TimeoutExpired): pass
         if a != "opencode": out.append(a); continue
         try: free = [m.strip() for m in subprocess.run(["opencode", "models"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL).stdout.split() if m.endswith("-free")]
         except (OSError, subprocess.TimeoutExpired): free = []
         out += ["opencode " + m for m in sorted(free, key=lambda m: next((i for i, g in enumerate(GOOD) if g in m), 9))]
     if not out: raise SystemExit("No AI agent found. Install opencode (it has free models), or set GAMBIT_AGENT to a command with {prompt} in it.")
     return out
+
+
+def agy(d, model, prompt, pic=None):
+    """The command for Antigravity. It has no switch for "no tools", so lock.py says no to each one, except for looking at the picture."""
+    (Path(d) / ".agents").mkdir(); (Path(d) / ".agents/hooks.json").write_text(json.dumps({"gambit": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": shlex.join([sys.executable, str(Path(__file__).with_name("lock.py")), *([str(pic)] if pic else [])]), "timeout": 20}]}]}}))
+    return ["agy", *(["--model", model] if model else []), "--no-server", "--sandbox", "--disable-slash-commands", "--output-format", "stream-json", "-p=" + (f"The picture is {pic}. Look at it first.\n\n" if pic else "") + prompt]
 
 
 def call(cmd, folder, limit, text=None):
@@ -46,7 +67,7 @@ def call(cmd, folder, limit, text=None):
 
 
 def run(agent, prompt, image=None, limit=150):
-    """What the agent said. It works in an empty folder, and claude and opencode get no tools at all."""
+    """What the agent said. It works in an empty folder, and claude, agy and opencode get no tools."""
     name, _, model = agent.partition(" ")
     with tempfile.TemporaryDirectory() as d:
         pic = Path(d) / "page.png"
@@ -55,7 +76,13 @@ def run(agent, prompt, image=None, limit=150):
             content = ([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(image).decode()}}] if image else []) + [{"type": "text", "text": prompt}]
             cmd = ["claude", "-p", "--model", model or "sonnet", "--tools", "", "--safe-mode", "--no-session-persistence", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
             said = call(cmd, d, limit, json.dumps({"type": "user", "message": {"role": "user", "content": content}}))
-            return next((r.get("result") or "" for r in map(json.loads, filter(None, said.splitlines())) if r.get("type") == "result"), "")
+            r = next((r for r in map(json.loads, filter(None, said.splitlines())) if r.get("type") == "result"), {})
+            if r.get("is_error"): raise OSError(str(r.get("result") or "error")[:200])
+            return r.get("result") or ""
+        if name == "agy" and "{prompt}" not in agent:
+            r = next((r["result"] for r in map(json.loads, (l for l in call(agy(d, model, prompt, pic if image else None), d, limit).splitlines() if l.startswith("{"))) if r.get("event") == "result"), {})
+            if r.get("status") != "SUCCESS": raise OSError(str(r.get("error") or r.get("status") or "no answer")[:200])
+            return r.get("response") or ""
         if name == "opencode" and "{prompt}" not in agent: (Path(d) / ".opencode/agents").mkdir(parents=True); (Path(d) / ".opencode/agents/alone.md").write_text(ALONE); cmd = ["opencode", "run", "-m", model, "--agent", "alone", prompt, *(["-f", str(pic)] if image else [])]
         elif "{prompt}" not in agent or image and "{image}" not in agent: return ""
         else: cmd = [w.replace("{prompt}", prompt).replace("{image}", str(pic) if image else "") for w in shlex.split(agent)]
@@ -65,9 +92,10 @@ def run(agent, prompt, image=None, limit=150):
 def stream(agent, prompt, limit=60):
     """The same as run(), but gives the answer piece by piece while it's being written. Claude thinks only a little here, because someone is waiting."""
     name, _, model = agent.partition(" ")
-    if "{prompt}" in agent or name not in ("claude", "opencode"): yield run(agent, prompt, None, limit); return
+    if "{prompt}" in agent or name not in ("claude", "agy", "opencode"): yield run(agent, prompt, None, limit); return
     with tempfile.TemporaryDirectory() as d:
         if name == "claude": model, _, effort = model.partition(" "); cmd = ["claude", "-p", "--model", model or "sonnet", "--effort", effort or "low", "--tools", "", "--safe-mode", "--no-session-persistence", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose"]; given = json.dumps({"type": "user", "message": {"role": "user", "content": prompt}})
+        elif name == "agy": cmd = agy(d, model, prompt); given = ""
         else: (Path(d) / ".opencode/agents").mkdir(parents=True); (Path(d) / ".opencode/agents/alone.md").write_text(ALONE); cmd = ["opencode", "run", "-m", model, "--agent", "alone", "--format", "json", prompt]; given = ""
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=d, start_new_session=True, text=True); end = threading.Timer(limit, lambda: p.poll() is None and os.killpg(p.pid, signal.SIGKILL)); end.start()
         try:
@@ -77,8 +105,11 @@ def stream(agent, prompt, limit=60):
                 try: e = json.loads(line)
                 except ValueError: continue
                 if e.get("type") == "error": raise OSError(str(e.get("error", {}).get("message", "error"))[:120])
+                if e.get("type") == "result" and e.get("is_error"): raise OSError(str(e.get("result") or "error")[:200])
+                if e.get("event") == "result" and e["result"].get("status") != "SUCCESS": raise OSError(str(e["result"].get("error") or e["result"].get("status"))[:200])
                 if e.get("type") == "stream_event" and (x := e["event"].get("delta", {}).get("text")): yield x
                 elif e.get("type") == "text": yield e["part"]["text"]
+                elif e.get("event") == "step_update" and e["step_update"].get("step_type") == "agent_response" and (x := e["step_update"].get("text_delta")): yield x
         finally:
             end.cancel()
             if p.poll() is None: os.killpg(p.pid, signal.SIGKILL)
@@ -92,6 +123,7 @@ def sees(agent):
         word = "".join(random.choices("ACDEFHJKLMNPRTUVWXY", k=6)); pic = subprocess.run(["magick", "-size", "420x130", "-gravity", "center", "-background", "white", "-fill", "black", f"label:{word}", "png:-"], capture_output=True, check=True).stdout
         try: got = run(agent, "Which word is in the attached picture? Answer with the word only.", pic, 60)
         except subprocess.TimeoutExpired: return False
+        except OSError as e: failed(agent, str(e)); return False
         known = json.loads(EYES.read_text()) if EYES.is_file() else {}; known[agent] = word in got.upper().replace(" ", ""); EYES.parent.mkdir(parents=True, exist_ok=True); EYES.write_text(json.dumps(known, indent=1))
     return known[agent]
 
@@ -121,13 +153,13 @@ def sample(s): return {k: sample(v) for k, v in s["properties"].items()} if s["t
 def ask(prompt, shape, image=None, not_by=None):
     """An answer in this shape from the first agent that manages it. not_by: an agent that shouldn't check its own work, if there's another."""
     global last
-    all_ = sorted(agents(), key=lambda a: (a in slow, a == not_by)); why = "no agent can see pictures" if image else ""
+    all_ = sorted(ready(agents()), key=lambda a: (resting.get(a, 0) > time.time(), a in slow, a == not_by)); why = "no agent can see pictures" if image else ""
     for agent in all_:
         if image and not sees(agent): continue
         extra = ""
         for _ in range(2):
             try: text = run(agent, prompt + "\n\nReply with one JSON object and nothing else, in exactly this shape (lists can be empty or longer):\n" + json.dumps(sample(shape)) + extra, image, 60 if image else 150)
-            except (subprocess.TimeoutExpired, OSError) as e: why = f"{agent}: {type(e).__name__}"; slow.add(agent); break
+            except (subprocess.TimeoutExpired, OSError) as e: why = f"{agent}: {e if isinstance(e, OSError) else type(e).__name__}"; failed(agent, str(e) if isinstance(e, OSError) else "") or slow.add(agent); break
             got = parse(text); bad = wrong(got, shape) if got is not None else "that wasn't JSON"
             if not bad: last = agent; return got
             why = f"{agent}: {bad}"; extra = f"\n\nYour last answer didn't fit: {bad}. Send the whole object again."

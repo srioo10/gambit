@@ -3,12 +3,12 @@
     python3 gambit.py serve [port]              opens the table for the iPad and this laptop
     python3 gambit.py add "TITLE" [FILE...]     puts a challenge on it from the terminal
 
-Settings, all optional: GAMBIT_AGENT ("claude sonnet;opencode", see agents.py), GAMBIT_NOTES (folder with your notes), GAMBIT_HOME (where challenges are kept)."""
-import base64, hmac, http.server, json, os, queue, re, secrets, shutil, socket, subprocess, sys, threading, time, urllib.parse, urllib.request
+Settings, all optional: GAMBIT_AGENT ("claude sonnet;agy;opencode", see agents.py), GAMBIT_NOTES (folder with your notes), GAMBIT_HOME (where challenges are kept)."""
+import base64, hashlib, hmac, http.server, json, os, queue, re, secrets, shutil, socket, subprocess, sys, threading, time, urllib.parse, urllib.request
 from pathlib import Path
 import agents, brain, facts as F, ghidra, mine, moves
 
-HOME = Path(os.environ.get("GAMBIT_HOME", Path.home() / ".local/share/gambit")); LOCK = threading.RLock(); boards = {}; listeners = []; inside = {}; round_ = {}; WHO = None
+HOME = Path(os.environ.get("GAMBIT_HOME", Path.home() / ".local/share/gambit")); LOCK = threading.RLock(); boards = {}; listeners = []; removed = {}; inside = {}; round_ = {}; WHO = None
 STUCK = 15 * 60; now = lambda: int(time.time())
 
 
@@ -18,7 +18,10 @@ def load():
     for f in sorted((HOME / "challenges").glob("*/board.json")):
         try: b = json.loads(f.read_text()); boards[b["id"]] = {**b, "busy": []}
         except (ValueError, KeyError): print(f"can't read {f}, left alone", flush=True)
-def save(b): f = folder(b["id"]) / "board.json"; f.parent.mkdir(parents=True, exist_ok=True); t = f.with_suffix(".tmp"); t.write_text(json.dumps(b, ensure_ascii=False)); t.replace(f)
+def table(c): return boards.get(c) or removed[c]
+def save(b):
+    if b["id"] in removed: return      # a round that was still busy must not bring it back
+    f = folder(b["id"]) / "board.json"; f.parent.mkdir(parents=True, exist_ok=True); t = f.with_suffix(".tmp"); t.write_text(json.dumps(b, ensure_ascii=False)); t.replace(f)
 def token():
     f = HOME / "token"
     if not f.is_file(): HOME.mkdir(parents=True, exist_ok=True); f.write_text(secrets.token_urlsafe(9)); f.chmod(0o600)
@@ -27,9 +30,16 @@ def token():
 
 def show(b, keep=True):
     """Tells every open page about a challenge."""
+    if b["id"] in removed: return
     if keep: save(b)
-    line = json.dumps({"board": b, "now": now()}, ensure_ascii=False)
+    tell({"board": b})
+def tell(what):
+    line = json.dumps({**what, "now": now()}, ensure_ascii=False)
     for q in list(listeners): q.put(line)
+def team():
+    """Who's asked first, and who steps in when one of them fails or is at its limit."""
+    names = list(dict.fromkeys(map(agents.nick, agents.ready(WHO or [])))); return {"agents": names[:brain.ATONCE], "spare": names[brain.ATONCE:]}
+def took_over(agent, why): t = team(); print(f"{agent} is at its limit: {why}", flush=True); tell({**t, "say": f"{agents.nick(agent)} is at its limit. " + (f"{' and '.join(t['agents'])} go on" if any(agents.resting.get(a, 0) < now() for a in WHO) else "So are the others, you still get the book of moves")})
 
 
 def new(title="", points=0):
@@ -83,10 +93,10 @@ def think(c, parent=None, wait=0, better=False):
     with LOCK: r["next"] += 1; me = r["next"]; r["good"] = r["good"] if better else me
     late = lambda: r["good"] > me
     def busy():
-        with LOCK: b = boards[c]; on = any(n >= r["good"] for n in r["run"]); b["busy"] = sorted(set(b["busy"]) - {parent or "all"} | ({parent or "all"} if on else set())); show(b)
+        with LOCK: b = table(c); on = any(n >= r["good"] for n in r["run"]); b["busy"] = sorted(set(b["busy"]) - {parent or "all"} | ({parent or "all"} if on else set())); show(b)
     def go():
         with LOCK:
-            b = boards[c]; up = next((p for p in b["paths"] if p["id"] == parent), None); gist = f"{b['title']}. {b['gist']}"; facts = list(b["facts"]); dead = [text_of(p) + (f" They found: {p['found']}" if p["found"] else "") for p in b["paths"] if p["state"] == "dead"]
+            b = table(c); up = next((p for p in b["paths"] if p["id"] == parent), None); gist = f"{b['title']}. {b['gist']}"; facts = list(b["facts"]); dead = [text_of(p) + (f" They found: {p['found']}" if p["found"] else "") for p in b["paths"] if p["state"] == "dead"]
             if plan := [p["name"] for p in b["paths"] if p["from"] == "me" and p["parent"] == parent and p["state"] in ("open", "on")]: gist += "\n\nAlready on their own list, so bring other ways: " + "; ".join(plan)
             if up: gist += f"\n\nThey're on this path: {text_of(up)}\nWhat they found on it: {up['found']}\nGive the next steps from there, not other beginnings."
             helped = {p["move"] for o in boards.values() for p in o["paths"] if p["state"] == "works" and p.get("move")}; files = [folder(c) / "files" / f["name"] for f in b["files"]]
@@ -115,7 +125,7 @@ def think(c, parent=None, wait=0, better=False):
 
 def look(c):
     """Reads the files again. The facts are there in well under a second."""
-    b = boards[c]; files = [folder(c) / "files" / f["name"] for f in b["files"]]; t = time.time()
+    b = table(c); files = [folder(c) / "files" / f["name"] for f in b["files"]]; t = time.time()
     with LOCK: b["looking"] = True; show(b, False)
     got = F.study(files)
     with LOCK: b["facts"] = got; b["looking"] = False; b["took"] = round((time.time() - t) * 1000); inside.pop(c, None); show(b)
@@ -128,10 +138,11 @@ def readable(c): f = folder(c) / "code.json"; return json.loads(f.read_text()) i
 def source(c): return "\n".join(ghidra.text(n, fs) for n, fs in readable(c).items())
 def decompile(c, name):
     """Ghidra takes a few seconds, so the first paths don't wait for it. When it's done the AIs look again, now with the real code."""
-    b = boards[c]
+    b = table(c)
     with LOCK: b["read"][name] = "reading"; show(b)
     got = ghidra.read(folder(c) / "files" / name)
     with LOCK:
+        if c in removed: return
         if got: (folder(c) / "code.json").write_text(json.dumps({**readable(c), name: got}, ensure_ascii=False))
         b["read"][name] = "done" if got else "nothing"; inside.pop(c, None); show(b)
     if got and b["state"] == "open": think(c, better=True)
@@ -163,7 +174,7 @@ def placed(b, got):
 
 def copy(c, png, upto):
     """Reads a drawing in the background. `upto`: how much ink was on the table when you asked, so what you draw meanwhile stays unread."""
-    b = boards[c]
+    b = table(c)
     try: got = agents.ask(COPY, DRAWN, png)
     except (RuntimeError, OSError, subprocess.SubprocessError) as e: print(f"drawing: {e}", flush=True); got = None
     with LOCK:
@@ -176,6 +187,22 @@ def copy(c, png, upto):
 
 
 # ---------- what you do on the table ----------
+def hush(b):
+    """Whatever the AIs are still working on for this one no longer counts."""
+    for (k, _), r in round_.items():
+        if k == b["id"]: r["next"] += 1; r["good"] = r["next"]
+    b["busy"] = []
+
+
+def remove(b):
+    """Off the table. Its files wait in "removed" for a week, in case it was a slip. Your notes are never touched."""
+    c = b["id"]; rest(b); hush(b); save(b); boards.pop(c); removed[c] = b; bin_ = HOME / "removed"; bin_.mkdir(exist_ok=True); shutil.rmtree(bin_ / c, ignore_errors=True); folder(c).rename(bin_ / c); os.utime(bin_ / c); empty(); tell({"gone": c})
+def back(c): b = removed.pop(c); (HOME / "removed" / c).rename(folder(c)); b["read"] = {n: s for n, s in b.get("read", {}).items() if s != "reading"}; b["reading"] = ""; boards[c] = b; show(b); b["files"] and threading.Thread(target=look, args=(c,), daemon=True).start()
+def empty():
+    for f in (HOME / "removed").glob("*"):
+        if time.time() - f.stat().st_mtime > 7 * 86400: shutil.rmtree(f, ignore_errors=True)
+
+
 def act(b, what, d):
     c = b["id"]
     if what == "words":
@@ -190,10 +217,7 @@ def act(b, what, d):
     elif what == "ai":
         b["ai"] = bool(d["on"]); show(b)
         if b["ai"]: think(c)
-        else:
-            for (k, _), r in round_.items():
-                if k == c: r["next"] += 1; r["good"] = r["next"]
-            b["busy"] = []; show(b)
+        else: hush(b); show(b)
     elif what == "path":
         p = next(p for p in b["paths"] if p["id"] == d["id"]); to = d.get("state", p["state"]); was = p["state"]
         if to not in ("open", "on", "dead", "works"): raise ValueError("no such state")
@@ -209,7 +233,8 @@ def act(b, what, d):
         show(b)
     elif what == "clip": clip(next(p for p in b["paths"] if p["id"] == d["id"])["mine"][int(d["i"])]["commands"][int(d["k"])]["text"])
     elif what == "solved":
-        rest(b); b["state"] = "solved" if d.get("on", True) else "open"; note(b, "solved" if b["state"] == "solved" else "opened again"); b["writeup"] = draft(b) if b["state"] == "solved" else ""; show(b)
+        rest(b); b["state"] = "solved" if d.get("on", True) else "open"; note(b, "solved" if b["state"] == "solved" else "opened again"); b["writeup"] = draft(b) if b["state"] == "solved" else ""; show(b)      # opened by mistake and solved again: the same page, unless you wrote in it
+    elif what == "remove": remove(b)
     elif what == "remove-file": b["files"] = [f for f in b["files"] if f["name"] != d["name"]]; b.get("read", {}).pop(d["name"], None); (folder(c) / "files" / Path(d["name"]).name).unlink(missing_ok=True); threading.Thread(target=look, args=(c,), daemon=True).start()
     else: raise ValueError("no such thing")
 
@@ -238,9 +263,9 @@ def draft(b):
     if m := chart(b): out += ["## The map", "", *m, ""]
     out += ["## Walkthrough", "", "<!-- your commands go here -->", ""]
     if lost: out += ["## What didn't work", "", *(f"- {p['name']}" + (f": {p['found']}" if p["found"] else "") + (f" ({clock(p['spent'])})" if p["spent"] > 59 else "") for p in lost), ""]
-    f = mine.VAULT / "gambit"; f.mkdir(parents=True, exist_ok=True); name = re.sub(r"[^\w .-]", "", b["title"]).strip() or b["id"]; path = f / f"{name}.md"; n = 2
-    while path.exists(): path = f / f"{name} ({n}).md"; n += 1
-    path.write_text("\n".join(out)); return path.name
+    f = mine.VAULT / "gambit"; f.mkdir(parents=True, exist_ok=True); name = re.sub(r"[^\w .-]", "", b["title"]).strip() or b["id"]; path = f / f"{name}.md"; n = 2; ours = b.get("wrote") or ["", ""]; print_ = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+    while path.exists() and not (path.name == ours[0] and print_(path) == ours[1]): path = f / f"{name} ({n}).md"; n += 1
+    path.write_text("\n".join(out)); b["wrote"] = [path.name, print_(path)]; return path.name
 
 
 # ---------- the web side ----------
@@ -263,7 +288,7 @@ class Page(http.server.BaseHTTPRequestHandler):
         self.say("not here", "text/plain", 404)
     def live(self):
         q = queue.Queue(); self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.send_header("Cache-Control", "no-store"); self.send_header("Connection", "close"); self.end_headers(); self.close_connection = True
-        with LOCK: first = json.dumps({"all": sorted(boards.values(), key=lambda b: b["made"]), "now": now(), "stuck": STUCK, "agents": [a.replace("opencode opencode/", "").replace("-free", "") for a in WHO[:brain.ATONCE]]}, ensure_ascii=False); listeners.append(q)
+        with LOCK: first = json.dumps({"all": sorted(boards.values(), key=lambda b: b["made"]), "now": now(), "stuck": STUCK, **team()}, ensure_ascii=False); listeners.append(q)
         try:
             self.wfile.write(f"data: {first}\n\n".encode()); self.wfile.flush()
             while True:
@@ -278,6 +303,9 @@ class Page(http.server.BaseHTTPRequestHandler):
         try:
             if r == "new": d = json.loads(self.rfile.read(size) or b"{}"); b = new(str(d.get("title", ""))[:120], int(d.get("points") or 0)); return self.say({"id": b["id"]})
             _, c, what = (r.split("/") + ["", ""])[:3]; b = boards.get(c) if r.startswith("c/") else None
+            if what == "back" and r.startswith("c/") and c in removed:
+                with LOCK: back(c)
+                return self.say({"ok": True})
             if not b: self.close_connection = True; return self.say("not here", "text/plain", 404)
             if what == "file": return self.take(b, size)
             if size > 4 << 20: self.close_connection = True; return self.say("too much", "text/plain", 413)
@@ -298,7 +326,7 @@ class Page(http.server.BaseHTTPRequestHandler):
 
 def serve(port="8322"):
     global WHO, KEY
-    load(); KEY = token()
+    load(); empty(); KEY = token(); agents.changed = took_over
     try: WHO = agents.agents()
     except SystemExit: WHO = []; print("No AI agent found, so you get the book of moves and your own notes only.", flush=True)
     for b in boards.values(): rest(b); b["reading"] = ""; b["read"] = {n: s for n, s in b.get("read", {}).items() if s != "reading"}

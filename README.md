@@ -34,7 +34,7 @@ It never solves the challenge or runs its files, and the only commands it shows 
 
 ## Start it
 
-You need Python 3.12 or newer on Linux, and one AI agent: [Claude Code](https://claude.com/claude-code) or [opencode](https://opencode.ai) with its free models. Without one you still get the facts, the book and your notes.
+You need Python 3.12 or newer on Linux, and one AI agent: [Claude Code](https://claude.com/claude-code), Antigravity (`agy`, for Gemini) or [opencode](https://opencode.ai) with its free models. If you have more than one, Claude goes first, and at its limit the next one takes over. Without one you still get the facts, the book and your notes.
 
 ```
 python3 gambit.py serve
@@ -44,7 +44,7 @@ Open the address it prints, on the laptop or on an iPad on the same Wi-Fi.
 
 ```
 GAMBIT_NOTES=~/notes  python3 gambit.py serve            your folder of notes and writeups
-GAMBIT_AGENT="claude haiku;opencode"  python3 gambit.py serve    other agents
+GAMBIT_AGENT="agy;opencode"  python3 gambit.py serve    other agents, or another order
 ```
 
 **Some CTFs don't allow AI.** Read the rules, and press "AI is on" to switch it off for that challenge.
