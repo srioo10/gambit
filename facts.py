@@ -46,6 +46,11 @@ FLAG = re.compile(rb"[A-Za-z][A-Za-z0-9_]{1,15}\{[ -z|~]{4,90}\}")
 def runs(b, n=6): return [m.group().decode() for m in re.finditer(rb"[\x20-\x7e\t]{%d,}" % n, b[:MOST])] + [m.group().decode("utf-16le") for m in re.finditer(rb"(?:[\x20-\x7e]\0){%d,}" % n, b[:MOST >> 2])]
 
 
+def morse(t):
+    """Morse words standing in the middle of normal text, like ... .- - ..- .-. -."""
+    return [m for l in t.splitlines() for m in re.findall(r"(?<!\S)(?:[.\-·–—_]{1,6}[ /]+){3,}[.\-·–—_]{1,6}(?!\S)", l) if re.search(r"[.·]", m) and re.search(r"[\-–—_]", m)]
+
+
 def codes(text):
     """Which writing a piece of text could be: hex, base64, Morse and so on."""
     t = "".join(text.split()); out = []
@@ -106,6 +111,7 @@ def text(b, name):
         for l in sorted({w for l in lines for w in re.findall(r"[^\s\"'<>=:,;]{20,}={0,2}|(?:[.\-/]{1,7} ){6,}[.\-/]+", l) if not re.match(r"https?://|[\w./-]+\.\w{2,4}$", w)}, key=len, reverse=True)[:40]:
             for k, x in codes(l)[:1]:
                 if k != "big-number" and not (k == "morse" and len(set(l)) < 2): out.append((k, f"has a piece that {x}: {short(l, 44)}", 2))
+        if (m := morse(t)) and not any(o[0] == "morse" for o in out): out.append(("morse", f"has {len(m)} piece{'s' * (len(m) > 1)} of Morse in the middle of its text: {short(m[0], 44)}", 3))
         if len(lines) > 3 and all(re.fullmatch(r"\s*-?\d+(?:\.\d+)?(?:[\s,;]+-?\d+(?:\.\d+)?){1,3}\s*", l) for l in lines[1:200] if l.strip()): out.append(("points", f"is {len(lines)} rows of {len(re.findall(r'-?[0-9.]+', lines[1]))} numbers, which could be points, pixels or readings", 2))
     out += numbers(t)
     if not out: out.append(("text", f"is text, {len(lines)} lines: {short(t, 80)}", 1))
@@ -181,13 +187,13 @@ def pem(b):
 
 # ---------- pictures ----------
 def png(b):
-    out = []; at = 8; parts = []; data = b""; head = None; bad = 0
+    out = []; at = 8; parts = []; data = []; head = None; bad = 0
     while at + 8 <= len(b):
         n, k = struct.unpack(">I4s", b[at:at + 8]); body = b[at + 8:at + 8 + n]
         if not k.isalpha() or len(body) < n: break
         parts.append(k.decode()); bad += zlib.crc32(k + body) != int.from_bytes(b[at + 8 + n:at + 12 + n]); at += 12 + n
         if k == b"IHDR" and len(body) == 13: head = struct.unpack(">IIBBBBB", body)
-        elif k == b"IDAT": data += body
+        elif k == b"IDAT": data.append(body)
         elif k in (b"tEXt", b"iTXt", b"zTXt"):
             key, _, v = body.partition(b"\0"); v = zlib.decompressobj().decompress(v[1:], 9999) if k == b"zTXt" and len(v) > 2 else v; key.startswith((b"Raw profile", b"XML:com.adobe", b"date:", b"Software")) or out.append(("note", f"has a text note inside, {short(key.decode('latin1'), 20)}: {short(v.decode('utf8', 'replace').strip(chr(0)), 60)}", 2))
         elif k == b"IEND": break
@@ -196,7 +202,7 @@ def png(b):
     if bad: out.append(("damaged", f"{bad} of its parts have a wrong checksum", 3))
     if not head: return out + [("damaged", "the PNG header is broken", 3)], b[at:]
     w, h, depth, colour = head[:4]; ch = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(colour, 3); line = (w * depth * ch + 7) // 8 + 1; out.append(("image", f"is a PNG, {w} by {h} pixels" + (", with a palette" if colour == 3 else ", with transparency" if colour in (4, 6) else ""), 0))
-    try: raw = zlib.decompressobj().decompress(data, 48 << 20)
+    try: raw = zlib.decompressobj().decompress(b"".join(data), 48 << 20)
     except zlib.error: raw = b""; out.append(("damaged", "the pixels don't unpack", 3))
     if raw and not head[6]:
         if len(raw) > line * h + line: out.append(("taller", f"has pixels for {len(raw) // line} rows, but says it's {h} high: part of the picture is hidden", 3))
@@ -331,6 +337,7 @@ def zip_(b, path, name, deep):
     return out, b[:0], more
 
 
+def pages(path): return tool("pdftotext", "-layout", str(path), "-", limit=6)
 def pdf(b):
     out = []; ends = b.count(b"%%EOF"); text_ = b
     for m in list(re.finditer(rb"stream\r?\n", b))[:400]:
@@ -359,6 +366,8 @@ def pcap(path):
     keys = [r[7] or r[8] for r in rows if r[7] or r[8]]
     if keys: n = collections.Counter(len(k.replace(":", "")) // 2 for k in keys).most_common(1)[0][0]; out.append(("usb-keys", f"has {len(keys)} USB input reports of {n} bytes, " + ("the size a keyboard sends" if n == 8 else "the size a mouse sends" if n in (3, 4, 5, 6, 7) else "from some input device"), 3))
     elif count.get("usb") or "usb" in dict(seen): out.append(("usb", f"is USB traffic" + (", with a disk being read" if any("scsi" in k or "usbms" in k for k in count) else ""), 3))
+    if any("user_dlt" in k for k in count):      # a private packet type, so tshark can't say what it is
+        raw = Path(path).read_bytes()[:MOST]; n = raw.count(b"USBC"); out.append(("usb", f"is raw traffic of a USB disk: {n} commands (USBC) with their answers and data between them", 3) if n > 2 and b"USBS" in raw else ("odd-packets", f"has a private packet type that Wireshark can't read by itself. The first packet starts with {raw[40:52].hex(' ')}", 2))
     web = [r for r in rows if r[3]]
     if web: posts = [r for r in web if r[3] == "POST"]; out.append(("http", f"has {len(web)} web requests in the clear" + (f", {len(posts)} of them send something" if posts else "") + f", like {short(max((r[4] for r in web), key=len), 50)}", 2))
     if any(r[10] for r in rows) or any(r[11].upper() in ("USER", "PASS") for r in rows) or any(k in count for k in ("telnet",)): out.append(("logins", "has a login in the clear", 3))
@@ -461,7 +470,7 @@ def look(name, b, path=None, deep=True):
         elif k == "jpg": out, rest = jpg(b); out += tail(rest)
         elif k == "wav": out, rest = wav(b); out += tail(rest)
         elif k in ("zip", "jar"): out, _, more = zip_(b, path, name, deep)
-        elif k == "pdf": out, rest = pdf(b); out += tail(rest)
+        elif k == "pdf": out, rest = pdf(b); out += tail(rest); out += [x for x in text(pages(path).encode(), "") if x[0] not in ("text", "log", "weblog", "html", "json", "email", "points")] if path else []
         elif k == "pcap" and path: out = pcap(path)
         elif k in ("elf", "exe"): out = program(b, path, k) if path else [(k, "is a program", 1)]
         elif k == "disk": out = disk(b, path)
@@ -499,6 +508,25 @@ def look(name, b, path=None, deep=True):
     return [(t, x, w) for t, x, w in dict.fromkeys(out)], more
 
 
+def main_(path, most=3600):
+    """The main routine of a program as readable instructions, and the ones it calls. It's only read, never run."""
+    out = tool("objdump", "-d", "-M", "intel", "--no-show-raw-insn", "-j", ".text", str(path), limit=6)[:9_000_000]; parts = {m[1]: m[2] for m in re.finditer(r"^[0-9a-f]+ <([^>]+)>:\n(.*?)(?=^[0-9a-f]+ <|\Z)", out, re.S | re.M)}
+    tidy = lambda s: "\n".join(re.sub(r"\s+", " ", l.split(":\t", 1)[1]).strip() for l in s.splitlines() if ":\t" in l and not re.search(r"\t(?:nop|endbr64|leave|push|pop|cs nop)\b", l))
+    todo, seen, text_ = ["main"], set(), ""
+    if "main" not in parts:      # the names were taken out: the start code hands main over just before it calls libc
+        whole = "\n".join(parts.values()); m = re.search(r"\brdi,(?:\[rip\+0x[0-9a-f]+\]\s+# |0x)([0-9a-f]+)[^\n]*\n(?:[^\n]*\n){0,3}?[^\n]*\bcall\b", whole); todo = [m[1]] if m else []; rows = whole.splitlines(); where = {l.split(":", 1)[0].strip(): i for i, l in enumerate(rows)}
+        def part(at):
+            i = where.get(at); out = []
+            while i is not None and i < len(rows) and len(out) < 400: out.append(rows[i]); i = None if re.search(r"\t(?:ret|hlt)\b", rows[i]) else i + 1
+            return "\n".join(out)
+    else: part = lambda n: parts.get(n, "")
+    while todo and len(text_) < most:
+        n = todo.pop(0)
+        if n in seen or not (body := part(n)): continue
+        seen.add(n); text_ += f"{n}:\n{tidy(body)}\n"; todo += re.findall(r"\bcall\s+[0-9a-f]+ <([^>@+]+)>", body) if "main" in parts else re.findall(r"\bcall\s+([0-9a-f]+) <(?![^>]*@)", body)
+    return text_[:most]
+
+
 def peek(files, most=2600):
     """A few lines out of the files themselves, for the AI: the start of a text, the telling words of a program."""
     out = []; files = list(files)[:12]
@@ -507,8 +535,19 @@ def peek(files, most=2600):
         if k == "zip":
             try: inner = [(f"{p.name} › {n}", kind(d, n), d) for n, d in zip_(b, p, p.name, True)[2]]
             except Exception: inner = []
+        look_at = p; hold = None
+        if b[:2] == b"\x1f\x8b":
+            try: d = zlib.decompressobj(31).decompress(p.open("rb").read(32 << 20), 48 << 20)
+            except zlib.error: d = b""
+            k = kind(d, p.stem); inner = [(p.stem, k, d)]
+            if k == "pcap": import tempfile; hold = tempfile.NamedTemporaryFile(prefix="gambit-", suffix=".pcap"); hold.write(d); hold.flush(); look_at = Path(hold.name)
+        if k == "pcap":
+            kinds = {}; lines = [re.sub(r"\s+", " ", l).strip()[:150] for l in tool("tshark", "-n", "-r", str(look_at), "-c", "6000", limit=6).splitlines()]      # a few packets of every kind, not only the first ones
+            for l in lines: w = l.split(" "); kinds.setdefault(w[5] if len(w) > 6 else "", []).append(l)
+            show = [l for v in kinds.values() for l in sorted(dict.fromkeys(v), key=lambda l: -len(set(l)))[:max(4, 34 // len(kinds))]]; inner = []; show and out.append((p.name, k, "\n".join(show[:40])))
         for n, k, d in inner[:6]:
-            t = d[:40000].decode("utf8", "replace") if k in ("text", "pem") else "\n".join(dict.fromkeys(w for w in runs(d, 6) if not re.search(r"GLIBC|GCC|^[._]|\.c$|crtstuff|_start|_fini|_ITM", w))) if k in ("elf", "exe", "data", "jar", "pyc") else ""
+            if k == "elf" and n == p.name and (m := main_(p)): out.append((n + ", its main routine", k, m))
+            t = d[:40000].decode("utf8", "replace") if k in ("text", "pem") else "\n".join(dict.fromkeys(w for w in runs(d, 6) if not re.search(r"GLIBC|GCC|^[._]|\.c$|crtstuff|_start|_fini|_ITM", w))) if k in ("elf", "exe", "data", "jar", "pyc") else pages(p) if k == "pdf" and n == p.name else ""
             if k == "text" and len(t) > most: t = t[:most * 2 // 3] + "\n[...]\n" + t[-most // 3:]
             if t.strip(): out.append((n, k, t))
     each = most * 2 // max(1, len(out)); return "\n".join(f"--- from {n} ({k}) ---\n{t[:max(300, min(most, each))]}" for n, k, t in out)[:most * 3]
@@ -517,7 +556,10 @@ def peek(files, most=2600):
 def study(files):
     """All the facts of all the files. Files packed in other files are looked at too, one level down."""
     def one(p):
-        p = Path(p); b = p.open("rb").read(MOST); out, more = look(p.name, b, p); rows = [{"file": p.name, "tag": t, "text": x, "weight": w} for t, x, w in out]
+        p = Path(p); b = p.open("rb").read(MOST)
+        try: out, more = look(p.name, b, p)
+        except Exception as e: print(f"{p.name}: {type(e).__name__}: {e}", file=sys.stderr, flush=True); out, more = [("odd", f"is {len(b):,} bytes and doesn't read like a normal {kind(b, p.name)} file", 2)], []
+        rows = [{"file": p.name, "tag": t, "text": x, "weight": w} for t, x, w in out]
         for n, d in more:
             tmp = None
             if kind(d, n) in ("elf", "exe", "pcap", "sqlite", "jpg", "png", "pdf", "disk", "mp3"):

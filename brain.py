@@ -27,6 +27,7 @@ def fits(answer, facts, inside):
     ids = {f["id"] for f in facts} | {"words"} | ({"inside"} if inside else set()); out = []; known = {m["id"]: m for m in B.BOOK}
     for p in answer["paths"][:5]:
         p["facts"] = [f for f in dict.fromkeys(x.strip().lower().strip("[]") for x in p["facts"]) if f in ids]
+        n = p["name"].strip().rstrip("."); n = known[n.lower()]["name"] if n.lower() in known else n.replace("-", " ") if " " not in n else n; p["name"] = n[:1].upper() + n[1:]
         if p["facts"] and p["name"].strip() and p["idea"].strip(): out.append({**p, "move": p["move"] if p["move"] in known else "", "learn": known[p["move"]]["learn"] if p["move"] in known else ""})
     return out
 
@@ -55,7 +56,9 @@ def one(agent, text, tell, limit=60):
 SMALL = {"the", "a", "an", "of", "in", "and", "to", "for", "with", "on", "as", "its", "from", "file", "files", "hidden", "data", "flag"}
 def words(p): return {re.sub(r"(ing|ed|es|s|ion)$", "", w) for w in re.findall(r"[a-z0-9]{3,}", (p["name"] + " " + p.get("idea", "")).lower())} - SMALL
 def same(a, b):
-    x, y = words(a), words(b); near = len(x & y) / max(1, min(len(x), len(y))); return near > .5 or bool(a.get("move")) and a.get("move") == b.get("move") and near > .22
+    """Whether two paths are the same idea in other words."""
+    x, y = words(a), words(b); near = len(x & y) / max(1, min(len(x), len(y))); n, m = words({"name": a["name"]}), words({"name": b["name"]}); name = len(n & m) / max(1, min(len(n), len(m)))
+    return near > .5 or near > .3 and name > .6 and len(n & m) > 1 or bool(a.get("move")) and a.get("move") == b.get("move") and near > .22
 
 
 def merge(book, said):
@@ -63,7 +66,8 @@ def merge(book, said):
     out = []
     for agent, paths in said.items():
         for i, p in enumerate(paths):
-            twin = next((o for o in out if agent not in o["by"] and same(o, p)), None); worth = 1 / (i + 1.4)
+            twin = next((o for o in out if same(o, p)), None); worth = 1 / (i + 1.4)
+            if twin and agent in twin["by"]: continue
             if twin: twin["score"] += worth; twin["by"].append(agent); twin["facts"] = list(dict.fromkeys(twin["facts"] + p["facts"]))
             else: out.append({**p, "score": worth, "by": [agent], "from": "ai"})
     top = book[0]["score"] if book else 1
@@ -74,16 +78,22 @@ def merge(book, said):
     return sorted(out, key=lambda p: -p["score"])
 
 
-def paths(gist, files, who=None, crossed=(), mine=(), limit=60):
-    """Yields (facts, paths, who answered) every time it gets better: the book's paths at once, then again with each path an agent finishes."""
-    facts = F.study(files); book = B.moves(gist, facts, mine=mine); yield facts, merge(book, {}), []
-    inside = F.peek(files); text = prompt(gist, facts, inside, crossed); said = {}; news = queue.Queue(); who = who or agents.agents()[:3]
+def think(gist, facts, inside, who, crossed=(), mine=(), limit=60, stop=lambda: False):
+    """Yields (paths, who answered) every time it gets better: the book's paths at once, then again with each path an agent finishes."""
+    book = B.moves(gist, facts, mine=mine); yield merge(book, {}), []
+    if not who: return
+    text = prompt(gist, facts, inside, crossed); said = {}; news = queue.Queue(); left = len(who)
     for a in who: threading.Thread(target=lambda a=a: news.put((a, None, one(a, text, lambda a, got: news.put((a, got, None)), limit))), daemon=True).start()
-    left = len(who)
-    while left:
+    while left and not stop():
         a, got, why = news.get()
         if got is None: left -= 1; why and print(f"{a}: {why}", file=sys.stderr, flush=True); continue
-        said[a] = fits({"paths": got}, facts, inside); yield facts, merge(book, said), list(said)
+        said[a] = fits({"paths": got}, facts, inside); yield merge(book, said), list(said)
+
+
+def paths(gist, files, who=None, crossed=(), mine=(), limit=60):
+    """The same from files on the disk: yields (facts, paths, who answered)."""
+    facts = F.study(files)
+    for list_, by in think(gist, facts, F.peek(files), who or agents.agents()[:3], crossed, mine, limit): yield facts, list_, by
 
 
 if __name__ == "__main__":

@@ -66,7 +66,7 @@ def stream(agent, prompt, limit=60):
     name, _, model = agent.partition(" ")
     if "{prompt}" in agent or name not in ("claude", "opencode"): yield run(agent, prompt, None, limit); return
     with tempfile.TemporaryDirectory() as d:
-        if name == "claude": cmd = ["claude", "-p", "--model", model or "sonnet", "--effort", "low", "--tools", "", "--safe-mode", "--no-session-persistence", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose"]; given = json.dumps({"type": "user", "message": {"role": "user", "content": prompt}})
+        if name == "claude": model, _, effort = model.partition(" "); cmd = ["claude", "-p", "--model", model or "sonnet", "--effort", effort or "low", "--tools", "", "--safe-mode", "--no-session-persistence", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose"]; given = json.dumps({"type": "user", "message": {"role": "user", "content": prompt}})
         else: (Path(d) / ".opencode/agents").mkdir(parents=True); (Path(d) / ".opencode/agents/alone.md").write_text(ALONE); cmd = ["opencode", "run", "-m", model, "--agent", "alone", "--format", "json", prompt]; given = ""
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=d, start_new_session=True, text=True); end = threading.Timer(limit, lambda: p.poll() is None and os.killpg(p.pid, signal.SIGKILL)); end.start()
         try:
